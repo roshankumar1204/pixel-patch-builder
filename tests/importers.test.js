@@ -53,3 +53,96 @@ test('image mask: transparent logos use alpha, others use darkness', () => {
   const dark = I.maskFromRGBA(rgba([[255, 255, 255, 255], [0, 0, 0, 255], [255, 255, 255, 255], [255, 255, 255, 255]]), 2, 2);
   assert.deepEqual(dark.mask, ['01', '00']);
 });
+
+// ---------- Missing LED indices (gaps) ----------
+test('points CSV: a missing index keeps its place as a blank (null)', () => {
+  const r = I.parsePointsCSV('index,x,y\n0,0,0\n1,1,0\n3,3,0\n');
+  assert.deepEqual(r.points, [[0, 0], [1, 0], null, [3, 0]]);
+  assert.equal(r.missing, 1);
+});
+
+test('points CSV: gaps are filled even when rows are out of order', () => {
+  const r = I.parsePointsCSV('led,x,y\n5,5,0\n2,2,0\n');
+  assert.deepEqual(r.points, [[2, 0], null, null, [5, 0]]);
+  assert.equal(r.missing, 2);
+});
+
+test('points CSV: numbering that starts at 1 gets no blank in front', () => {
+  const r = I.parsePointsCSV('id,x,y\n1,1,1\n2,2,2\n');
+  assert.deepEqual(r.points, [[1, 1], [2, 2]]);
+  assert.equal(r.missing, 0);
+});
+
+test('points CSV: without an index column there are no gaps', () => {
+  const r = I.parsePointsCSV('x,y\n1,1\n2,2\n');
+  assert.deepEqual(r.points, [[1, 1], [2, 2]]);
+  assert.equal(r.missing, 0);
+});
+
+test('points CSV: a huge index jump is rejected instead of making millions of blanks', () => {
+  assert.throws(() => I.parsePointsCSV('index,x,y\n0,0,0\n90000000,1,1\n'), /gap/i);
+});
+
+test('fitPoints keeps blanks in place and ignores them for size', () => {
+  assert.deepEqual(I.fitPoints([[100, 100], null, [200, 150]], 10, 2, 3), [[2, 3], null, [12, 8]]);
+});
+
+// ---------- SVG paths with several sub-shapes ----------
+const pathShape = (d) => [{ tag: 'path', attr: (k) => ({ d })[k] }];
+const corners = (pts) => pts.map((p) => p.map((v) => Math.round(v)));
+const hasDuplicateCorner = (pts) => new Set(corners(pts).map(String)).size !== pts.length;
+
+test('simplify keeps the corners of a loop that ends where it starts', () => {
+  assert.deepEqual(I.simplify([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], 0.15), [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]);
+});
+
+test('splitSubpaths splits at move-to, makes everything absolute and keeps Z per sub-shape', () => {
+  const s = I.splitSubpaths('m0,0 h10 v10 h-10 z m20,0 h10 v10 h-10 z M50,0 l5,5');
+  assert.equal(s.length, 3);
+  assert.deepEqual(s.map((x) => x.closed), [true, true, false]);
+  assert.match(s[1].d, /^M20,0 /); // relative m after z is measured from the previous start point
+  assert.match(s[2].d, /^M50,0 L55,5$/);
+});
+
+test('splitSubpaths reads compact arc flags and implicit line-tos', () => {
+  const s = I.splitSubpaths('M0 0a5 5 0 1010 0 M20 0 30 0 40 0');
+  assert.equal(s.length, 2);
+  assert.match(s[0].d, /A5,5 0 1,0 10,0$/);
+  assert.equal(s[1].d, 'M20,0 L30,0 L40,0');
+});
+
+test('SVG square with a square hole keeps both outlines, each closed with 4 corners', () => {
+  const paths = I.svgShapesToPaths(pathShape('M0,0 H100 V100 H0 Z M30,30 H70 V70 H30 Z'), 100, 0, 0);
+  assert.equal(paths.length, 2);
+  paths.forEach((p) => { assert.equal(p.closed, true); assert.equal(p.points.length, 4); assert.ok(!hasDuplicateCorner(p.points)); });
+  assert.deepEqual(corners(paths[0].points), [[0, 0], [100, 0], [100, 100], [0, 100]]);
+  assert.deepEqual(corners(paths[1].points), [[30, 30], [70, 30], [70, 70], [30, 70]]);
+});
+
+test('SVG with two separate squares in one path: no extra LED where an outline closes', () => {
+  const paths = I.svgShapesToPaths(pathShape('M0,0 H40 V40 H0 Z M60,0 H100 V40 H60 Z'), 100, 0, 0);
+  assert.equal(paths.length, 2);
+  paths.forEach((p) => { assert.equal(p.closed, true); assert.equal(p.points.length, 4); });
+  assert.deepEqual(corners(paths[1].points), [[60, 0], [100, 0], [100, 40], [60, 40]]);
+});
+
+test('SVG relative sub-paths (letter-style "m ... z m ... z") land in the right place', () => {
+  const paths = I.svgShapesToPaths(pathShape('m0,0 h100 v100 h-100 z m30,30 h40 v40 h-40 z'), 100, 0, 0);
+  assert.equal(paths.length, 2);
+  assert.deepEqual(corners(paths[1].points), [[30, 30], [70, 30], [70, 70], [30, 70]]);
+});
+
+test('SVG outline that returns to its start without Z counts as closed', () => {
+  const paths = I.svgShapesToPaths(pathShape('M0,0 L100,0 L100,100 L0,100 L0,0'), 100, 0, 0);
+  assert.equal(paths.length, 1);
+  assert.equal(paths[0].closed, true);
+  assert.equal(paths[0].points.length, 4);
+});
+
+test('SVG imported loop gives LEDs with no doubled pixel at the seam', () => {
+  const Core = require('../src/core.js');
+  const [p] = I.svgShapesToPaths(pathShape('M0,0 H10 V10 H0 Z'), 10, 0, 0);
+  const px = Core.generatePixels(Core.createElement('path', { points: p.points, closed: p.closed, spacing: 1 }));
+  assert.equal(px.length, 40);
+  assert.equal(new Set(px.map((q) => q.x + ',' + q.y)).size, px.length);
+});

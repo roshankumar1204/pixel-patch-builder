@@ -111,7 +111,7 @@
     const base = ELEMENT_DEFAULTS[type];
     if (!base) throw new Error('Unknown element type: ' + type);
     const el = Object.assign({}, base, overrides || {});
-    if (el.points) el.points = el.points.map((p) => p.slice(0, 3).map((v) => num(v)));
+    if (el.points) el.points = el.points.map((p) => (p == null ? null : p.slice(0, 3).map((v) => num(v))));
     if (el.mask) el.mask = el.mask.map(String);
     return el;
   }
@@ -344,7 +344,10 @@
   }
 
   function pointsShape(el) {
-    return (Array.isArray(el.points) ? el.points : []).map((p) => ({ x: num(p[0]), y: num(p[1]), z: p.length > 2 ? num(p[2]) : null }));
+    // null = an LED that is on the strip but missing from the imported file: it keeps its channels.
+    return (Array.isArray(el.points) ? el.points : []).map((p) => (p == null
+      ? { blank: true }
+      : { x: num(p[0]), y: num(p[1]), z: p.length > 2 ? num(p[2]) : null }));
   }
 
   const SHAPES = {
@@ -379,6 +382,7 @@
   function boundsOf(pts) {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const p of pts) {
+      if (p.blank) continue;
       if (p.x < minX) minX = p.x;
       if (p.y < minY) minY = p.y;
       if (p.x > maxX) maxX = p.x;
@@ -400,7 +404,7 @@
       const b = boundsOf(pts);
       const cx = (b.minX + b.maxX) / 2, cy = (b.minY + b.maxY) / 2;
       const a = (rot * Math.PI) / 180, cos = Math.cos(a), sin = Math.sin(a);
-      pts = pts.map((p) => ({
+      pts = pts.map((p) => (p.blank ? p : {
         x: cx + (p.x - cx) * cos - (p.y - cy) * sin,
         y: cy + (p.x - cx) * sin + (p.y - cy) * cos,
         z: p.z,
@@ -422,6 +426,7 @@
         const copy = ry * nx + rx;
         const used = dedupe ? new Set() : null;
         for (const p of pts) {
+          if (p.blank) { out.push({ blank: true, copy }); continue; }
           const q = {
             x: Math.round(p.x + rx * stepX), y: Math.round(p.y + ry * stepY),
             z: p.z != null ? Math.round(p.z) : z, copy,
@@ -444,7 +449,7 @@
       case 'strip': el.x1 += dx; el.x2 += dx; el.y1 += dy; el.y2 += dy; break;
       case 'circle': el.cx += dx; el.cy += dy; break;
       case 'path': case 'points':
-        el.points = el.points.map((p) => [p[0] + dx, p[1] + dy].concat(p.length > 2 ? [p[2]] : []));
+        el.points = el.points.map((p) => (p == null ? null : [p[0] + dx, p[1] + dy].concat(p.length > 2 ? [p[2]] : [])));
         break;
       default: el.x += dx; el.y += dy;
     }
@@ -501,7 +506,8 @@
         return;
       }
       const pos = generatePixels(el);
-      if (pos.length === 0) {
+      const blank = pos.reduce((n, p) => n + (p.blank ? 1 : 0), 0);
+      if (pos.length === blank) {
         warnings.push({ level: 'warn', text: `"${name}" has no pixels.` });
         elements.push({ index: ei, name, type: el.type, count: 0 });
         return;
@@ -530,6 +536,7 @@
           universe++;
           pixInUni = 0;
         }
+        if (p.blank) { pixInUni++; return; } // missing LED: its channels stay reserved
         const port = portOf(universe);
         pixels.push({
           id: id++,
@@ -547,11 +554,17 @@
       });
       const a = pixels[startIdx], b = pixels[pixels.length - 1];
       elements.push({
-        index: ei, name, type: el.type, count: pos.length,
+        index: ei, name, type: el.type, count: pos.length - blank, blank,
         start: { universe: a.universe, channel: a.channel, controller: a.controller, port: a.port },
         end: { universe: b.universe, channel: b.channel + ch - 1, controller: b.controller, port: b.port },
         universes: b.universe - a.universe + 1,
       });
+      if (blank) {
+        warnings.push({
+          level: 'warn',
+          text: `"${name}" has ${blank} missing LED(s) (gaps in the LED numbering). Their channels are kept free so the LEDs after them keep the right address.`,
+        });
+      }
     });
 
     // Validation
