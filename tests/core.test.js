@@ -221,3 +221,35 @@ test('sharp path corners do not stack pixels', () => {
   const px = Core.generatePixels(Core.createElement('path', { points: [[0, 20], [10, 0], [20, 20]], spacing: 0.7 }));
   assert.equal(new Set(px.map((p) => p.x + ',' + p.y)).size, px.length);
 });
+
+// ---------- Blank pixels (missing LEDs in imported point lists) ----------
+test('a blank point keeps its DMX channels but is not exported', () => {
+  const el = Core.createElement('points', { points: [[0, 0], [1, 0], null, [3, 0]] });
+  const p = Core.buildPatch(project([el]));
+  assert.equal(p.pixels.length, 3);
+  assert.deepEqual(p.pixels.map((x) => x.channel), [1, 4, 10]);
+  assert.deepEqual(p.pixels.map((x) => x.index), [1, 2, 4]); // LED number on the strip
+  assert.equal(p.elements[0].count, 3);
+  assert.equal(p.elements[0].blank, 1);
+  assert.deepEqual(p.elements[0].end, { universe: 1, channel: 12, controller: 1, port: 1 });
+  assert.ok(p.warnings.some((w) => /missing/i.test(w.text)));
+  assert.equal(Core.toCSV(p).trim().split('\r\n').length, 4); // header + 3 LEDs
+});
+
+test('a blank point counts towards the universe split', () => {
+  const s = { pixelType: 'RGB', maxPixelsPerUniverse: 2, firstUniverse: 1 };
+  const el = Core.createElement('points', { points: [[0, 0], [1, 0], null, [3, 0]] });
+  const p = Core.buildPatch({ settings: s, elements: [el] });
+  assert.deepEqual(p.pixels.map((x) => [x.universe, x.channel]), [[1, 1], [1, 4], [2, 4]]);
+});
+
+test('blank points survive createElement, rotate, repeat and move', () => {
+  const el = Core.createElement('points', { points: [[0, 0], null, [2, 0]], rotation: 90, repeatX: 2 });
+  assert.deepEqual(el.points[1], null);
+  const px = Core.generatePixels(el);
+  assert.equal(px.length, 6);
+  assert.deepEqual(px.map((q) => !!q.blank), [false, true, false, false, true, false]);
+  Core.translateElement(el, 1, 1);
+  assert.deepEqual(el.points, [[1, 1], null, [3, 1]]);
+  assert.equal(Core.pixelCount(el), 6);
+});

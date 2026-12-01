@@ -19,11 +19,14 @@
   }
 
   // ---------------- CSV points ----------------
+  const MAX_POINTS = 500000; // same as the core pixel limit
+
   /**
    * Parses a CSV/TSV list of LED positions (e.g. from MariMapper or another mapping tool).
    * Accepts a header with x/y/z (and optional index/id/led) columns, or plain numbers:
    * 2 cols = x,y; 3 cols = x,y,z; 4+ cols = index,x,y,z.
-   * Returns points in LED order: [[x,y,z?], ...]
+   * Returns points in LED order: [[x,y,z?] | null, ...]. null = an LED missing from the file
+   * (gap in the index column); it still uses its DMX channels.
    */
   function parsePointsCSV(text) {
     const lines = String(text).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
@@ -54,14 +57,28 @@
       });
     });
     recs.sort((a, b) => a.i - b.i);
-    return { points: recs.map((r) => r.p), hasZ: recs.some((r) => r.p.length > 2) };
+    const hasZ = recs.some((r) => r.p.length > 2);
+    // With an LED index column, a missing index is a real LED on the strip that the mapper
+    // could not see: keep its place as a blank (null) so every LED after it keeps its address.
+    const indexed = ii >= 0 && recs.length > 0 && recs.every((r) => Number.isInteger(r.i));
+    if (!indexed) return { points: recs.map((r) => r.p), hasZ, missing: 0, duplicates: 0 };
+    const first = recs[0].i, span = recs[recs.length - 1].i - first + 1;
+    if (span > MAX_POINTS) {
+      throw new Error(`The LED index jumps from ${first} to ${recs[recs.length - 1].i} - that gap is too big. Check the index column.`);
+    }
+    const points = new Array(span).fill(null);
+    let duplicates = 0; // the same index twice: keep the first row
+    recs.forEach((r) => { if (points[r.i - first] === null) points[r.i - first] = r.p; else duplicates++; });
+    const missing = points.reduce((n, p) => n + (p === null ? 1 : 0), 0);
+    return { points, hasZ, missing, duplicates };
   }
 
   /** Scales points so the X/Y width equals targetWidth and moves them to start at (ox, oy). Z is scaled and shifted to start at 0. */
   function fitPoints(points, targetWidth, ox, oy) {
-    if (!points.length) return [];
+    if (!points.some(Boolean)) return points.map(() => null);
     let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity;
     points.forEach((p) => {
+      if (!p) return;
       minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
       minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
       if (p.length > 2) minZ = Math.min(minZ, p[2]);
@@ -69,6 +86,7 @@
     const span = Math.max(maxX - minX, maxY - minY) || 1;
     const k = targetWidth > 0 ? targetWidth / span : 1;
     return points.map((p) => {
+      if (!p) return null;
       const q = [ox + (p[0] - minX) * k, oy + (p[1] - minY) * k];
       if (p.length > 2) q.push((p[2] - minZ) * k);
       return q;
@@ -85,10 +103,13 @@
     while (stack.length) {
       const [a, b] = stack.pop();
       const [ax, ay] = points[a], [bx, by] = points[b];
-      const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy) || 1;
+      const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy);
       let maxD = -1, idx = -1;
       for (let i = a + 1; i < b; i++) {
-        const d = Math.abs(dy * points[i][0] - dx * points[i][1] + bx * ay - by * ax) / len;
+        // When the chord has no length (a loop that ends where it starts), measure from the point itself.
+        const d = len < 1e-9
+          ? Math.hypot(points[i][0] - ax, points[i][1] - ay)
+          : Math.abs(dy * points[i][0] - dx * points[i][1] + bx * ay - by * ax) / len;
         if (d > maxD) { maxD = d; idx = i; }
       }
       if (maxD > tol) { keep[idx] = 1; stack.push([a, idx], [idx, b]); }
@@ -160,6 +181,75 @@
   }
 
   /**
+   * Splits SVG path data into its sub-paths (one per move-to, or after a Z that is not
+   * followed by a move-to). Every command is rewritten in absolute coordinates so each
+   * sub-path stands on its own. Returns [{d, closed}] - closed = the sub-path ends with Z.
+   */
+  function splitSubpaths(d) {
+    const s = String(d || '');
+    const NUM = /[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/y;
+    const ARGS = { M: 2, L: 2, T: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, A: 7 };
+    const r6 = (v) => Math.round(v * 1e6) / 1e6;
+    let i = 0;
+    const skip = () => { while (i < s.length && /[\s,]/.test(s[i])) i++; };
+    const readNum = () => { skip(); NUM.lastIndex = i; const m = NUM.exec(s); if (!m) return null; i = NUM.lastIndex; return Number(m[0]); };
+    const readFlag = () => { skip(); return s[i] === '0' || s[i] === '1' ? Number(s[i++]) : null; };
+    const out = [];
+    let cur = null, cx = 0, cy = 0, sx = 0, sy = 0, cmd = null;
+    const finish = () => { if (cur && cur.parts.length > 1) out.push({ d: cur.parts.join(' '), closed: cur.closed }); cur = null; };
+    const moveTo = (x, y) => { finish(); cur = { parts: [`M${r6(x)},${r6(y)}`], closed: false }; sx = cx = x; sy = cy = y; };
+    while (true) {
+      skip();
+      if (i >= s.length) break;
+      if (/[A-Za-z]/.test(s[i])) {
+        cmd = s[i++];
+        if (!/[MLHVCSQTAZ]/i.test(cmd)) break; // unknown command: stop, like a browser does
+      } else if (!cmd) break;
+      const U = cmd.toUpperCase(), rel = cmd !== U;
+      if (U === 'Z') {
+        if (cur) { cur.parts.push('Z'); cur.closed = true; }
+        finish();
+        cx = sx; cy = sy; cmd = null; // numbers right after Z are invalid
+        continue;
+      }
+      // read one argument group
+      const v = [];
+      for (let k = 0; k < ARGS[U]; k++) {
+        const x = U === 'A' && (k === 3 || k === 4) ? readFlag() : readNum();
+        if (x === null) { i = s.length; break; } // malformed: stop here
+        v.push(x);
+      }
+      if (v.length < ARGS[U]) break;
+      const ox = rel ? cx : 0, oy = rel ? cy : 0;
+      if (U === 'M') {
+        moveTo(v[0] + ox, v[1] + oy);
+        cmd = rel ? 'l' : 'L'; // extra pairs after a move-to are line-tos
+        continue;
+      }
+      if (!cur) moveTo(cx, cy); // drawing straight after Z starts a new sub-path at the same point
+      let seg;
+      switch (U) {
+        case 'L': case 'T': cx = v[0] + ox; cy = v[1] + oy; seg = `${U}${r6(cx)},${r6(cy)}`; break;
+        case 'H': cx = v[0] + (rel ? cx : 0); seg = `L${r6(cx)},${r6(cy)}`; break;
+        case 'V': cy = v[0] + (rel ? cy : 0); seg = `L${r6(cx)},${r6(cy)}`; break;
+        case 'A':
+          cx = v[5] + ox; cy = v[6] + oy;
+          seg = `A${v[0]},${v[1]} ${v[2]} ${v[3]},${v[4]} ${r6(cx)},${r6(cy)}`;
+          break;
+        default: { // C, S, Q: pairs of points, the last one is the end point
+          const pts = [];
+          for (let k = 0; k < v.length; k += 2) pts.push(`${r6(v[k] + ox)},${r6(v[k + 1] + oy)}`);
+          cx = v[v.length - 2] + ox; cy = v[v.length - 1] + oy;
+          seg = U + pts.join(' ');
+        }
+      }
+      cur.parts.push(seg);
+    }
+    finish();
+    return out;
+  }
+
+  /**
    * Samples path data every `step` units (in the path's own units), applies matrix m,
    * and splits into separate runs where the path jumps (move-to).
    */
@@ -194,8 +284,8 @@
     // 1st pass: rough bounds to choose sampling step
     const raw = [];
     shapes.forEach((s) => {
-      const d = shapeToPathD(s.tag, s.attr);
-      if (d) raw.push({ d, m: s.matrix || IDENTITY, closed: /z\s*$/i.test(d.trim()) });
+      // Each sub-path (outer outline, hole, separate piece) becomes its own line with its own "closed".
+      splitSubpaths(shapeToPathD(s.tag, s.attr)).forEach((sp) => raw.push({ d: sp.d, m: s.matrix || IDENTITY, closed: sp.closed }));
     });
     if (!raw.length) return [];
     let coarse = [];
@@ -220,8 +310,12 @@
     runs.forEach(({ run }) => run.forEach((p) => { minX = Math.min(minX, p[0]); minY = Math.min(minY, p[1]); }));
     return runs.map(({ run, closed }) => {
       let pts = run.map((p) => [ox + (p[0] - minX) * k, oy + (p[1] - minY) * k]);
-      if (closed && pts.length > 2 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 0.5) pts.pop();
+      // An outline that comes back to its start is a loop even without Z. Simplify the whole
+      // loop, then drop the repeated end point so the seam does not get a second LED.
+      const near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) < 0.5;
+      if (pts.length > 2 && near(pts[0], pts[pts.length - 1])) closed = true;
       pts = simplify(pts, 0.15).map((p) => [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100]);
+      if (closed && pts.length > 2 && near(pts[0], pts[pts.length - 1])) pts.pop();
       return { points: pts, closed };
     }).filter((p) => p.points.length >= 2);
   }
@@ -255,5 +349,5 @@
     return { mask, mode: useAlpha ? 'alpha' : 'dark' };
   }
 
-  return { parsePointsCSV, fitPoints, simplify, parseTransform, shapeToPathD, samplePath, svgShapesToPaths, maskFromRGBA, mul, IDENTITY };
+  return { parsePointsCSV, fitPoints, simplify, parseTransform, shapeToPathD, splitSubpaths, samplePath, svgShapesToPaths, maskFromRGBA, mul, IDENTITY };
 });

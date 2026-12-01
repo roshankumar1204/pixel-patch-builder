@@ -182,7 +182,11 @@
     ]),
     points: withCommon([
       NAME,
-      { type: 'info', text: (e) => `${e.points.length} imported points, wired in file order.` },
+      { type: 'info', text: (e) => {
+        const blank = e.points.filter((p) => !p).length;
+        return `${e.points.length - blank} imported points, wired in LED index order.`
+          + (blank ? ` ${blank} missing LED(s) keep their channels free.` : '');
+      } },
     ]),
   };
   const TYPE_LABEL = {
@@ -507,9 +511,15 @@
   }
   function importPointsCSV(file) {
     file.text().then((txt) => {
-      const { points } = Imp.parsePointsCSV(txt);
-      if (points.length < 1) { alert('No x / y values found in that file.'); return; }
-      const w = askNumber(`Found ${points.length} LEDs. How many pixels wide should the layout be?`, Math.min(200, Math.max(10, Math.round(Math.sqrt(points.length) * 2))));
+      let res;
+      try { res = Imp.parsePointsCSV(txt); } catch (err) { alert(err.message); return; }
+      const { points, missing, duplicates } = res;
+      if (!points.some(Boolean)) { alert('No x / y values found in that file.'); return; }
+      const notes = [];
+      if (missing) notes.push(`${missing} LED number(s) are missing from the file. They are kept as blank pixels so the LEDs after them keep the right DMX address.`);
+      if (duplicates) notes.push(`${duplicates} row(s) repeat an LED number that was already used. Only the first row for each number was kept.`);
+      const intro = `Found ${points.length - missing} LEDs.` + (notes.length ? '\n\n' + notes.join('\n\n') + '\n\n' : ' ');
+      const w = askNumber(`${intro}How many pixels wide should the layout be?`, Math.min(200, Math.max(10, Math.round(Math.sqrt(points.length) * 2))));
       if (!w) return;
       const spot = nextFreeSpot();
       addElement('points', { name: file.name.replace(/\.[^.]+$/, ''), points: Imp.fitPoints(points, w, spot.x, spot.y) });
